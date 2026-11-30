@@ -1,323 +1,359 @@
-"""
-gradio_app.py - واجهة شات تفاعلية لنظام Corrective RAG (الصيدلية / متعدد اللغات):
-  - محادثة مباشرة مع دعم اختيار اللغة (تلقائي، العربية، English)
-  - عرض المصادر والمقاطع المسترجعة وحالة الاستشهاد بها
-  - تبويب إضافي لاختبار النظام عبر ملف Excel وتصدير النتائج
-
-التشغيل محليًا مع Gemini API:
-  set LLM_PROVIDER=gemini
-  set GEMINI_API_KEY=your_key
-  python gradio_app.py
-"""
 import os
 import re
-import tempfile
-from pathlib import Path
-from typing import Optional
-
-import gradio as gr
+import time
+import streamlit as st
 
 import config
-from evaluate_excel import run_excel_evaluation
 from rag_engine import LLMError, RAGEngine
 
-engine = RAGEngine()
-course_choices = ["All Categories"] + engine.courses
-source_mode_map = {
+st.set_page_config(
+    page_title="Pharmacy Corrective RAG Assistant",
+    page_icon="💊",
+    layout="wide",
+)
+
+SOURCE_MODE_MAP = {
     "الكل (كتب + جداول أدوية)": None,
     "الكتب فقط (PDF)": "primary_book",
     "بيانات الأدوية والمراجع السريعة (CSV/DOCX/TXT)": "quick_ref",
 }
 
-lang_choice_map = {
+LANG_MODE_MAP = {
     "تلقائي (Auto)": None,
     "العربية": "ar",
     "English": "en",
 }
-lang_label_map = {
-    None: "تلقائي (Auto)",
-    "ar": "العربية",
-    "en": "English",
-}
+
+QUICK_PHARMACY_PROMPTS = [
+    ("💊 بديل متوفر", "لو الدواء ده غير متوفر أو رصيده 0 هات البديل المتوفر بنفس المادة الفعالة:"),
+    ("💰 السعر والرصيد", "ما هو سعر الدواء والكمية المتوفرة في المخزون وحالة التوفر:"),
+    ("🔤 تصحيح الاسم", "ابحث عن الدواء التالي مع تصحيح أي خطأ إملائي وعرض المادة الفعالة:"),
+    ("🌐 English Check", "Check availability, price, stock quantity, and active-ingredient alternatives for:"),
+]
 
 
-def resolve_effective_lang(question: str, selected_lang_label: str) -> str:
-    mapped = lang_choice_map.get(selected_lang_label)
-    if mapped in ("ar", "en"):
-        return mapped
-    if config.DEFAULT_LANG in ("ar", "en"):
-        return config.DEFAULT_LANG
-    return "ar" if re.search(r"[\u0600-\u06FF]", question or "") else "en"
+def get_secret_or_env(key: str, default: str = "") -> str:
+    try:
+        if key in st.secrets:
+            val = str(st.secrets[key]).strip()
+            if val:
+                return val
+    except Exception:
+        pass
+    return os.getenv(key, default).strip()
+
+
+def sync_runtime_config() -> None:
+    provider = get_secret_or_env("LLM_PROVIDER", config.LLM_PROVIDER)
+    if provider:
+        config.LLM_PROVIDER = provider.lower()
+
+    gemini_key = get_secret_or_env("GEMINI_API_KEY", config.GEMINI_API_KEY)
+    if gemini_key:
+        config.GEMINI_API_KEY = gemini_key
+
+    gemini_model = get_secret_or_env("GEMINI_MODEL", config.GEMINI_MODEL)
+    if gemini_model:
+        config.GEMINI_MODEL = gemini_model
+
+    hf_token = get_secret_or_env("HF_TOKEN", config.HF_TOKEN)
+    if hf_token:
+        config.HF_TOKEN = hf_token
+
+    hf_model = get_secret_or_env("HF_MODEL", config.HF_MODEL)
+    if hf_model:
+        config.HF_MODEL = hf_model
+
+
+@st.cache_resource(show_spinner="جاري تحميل فهرس الصيدلية ومحرك Corrective RAG...")
+def load_engine() -> RAGEngine:
+    sync_runtime_config()
+    return RAGEngine()
 
 
 def get_active_model_label() -> str:
-    if config.LLM_PROVIDER == "gemini":
-        return f"Gemini (`{config.GEMINI_MODEL}`)"
-    if config.LLM_PROVIDER == "huggingface":
-        return f"Hugging Face (`{config.HF_MODEL}`)"
-    return f"Ollama (`{config.OLLAMA_MODEL}`)"
+    provider = (config.LLM_PROVIDER or "").strip().lower()
+    if provider == "gemini":
+        return f"Gemini • {config.GEMINI_MODEL}"
+    if provider == "huggingface":
+        return f"Hugging Face • {config.HF_MODEL}"
+    return f"Ollama • {config.OLLAMA_MODEL}"
 
 
-def format_sources_markdown(
-    selected_course: str,
-    chunks: list[dict],
-    lang_mode_label: str = "تلقائي (Auto)",
-    effective_lang: Optional[str] = None,
-) -> str:
-    course_label = "جميع الأقسام" if selected_course == "All Categories" else selected_course
-    eff_label = lang_label_map.get(effective_lang, "تلقائي (Auto)") if effective_lang else lang_mode_label
+def detect_direction(text: str) -> str:
+    if not text:
+        return "rtl"
+    ar_count = len(re.findall(r"[\u0600-\u06FF]", text))
+    en_count = len(re.findall(r"[A-Za-z]", text))
+    return "ltr" if en_count > ar_count else "rtl"
 
-    if not chunks:
-        return (
-            f"**القسم:** `{course_label}` | **اللغة:** `{lang_mode_label}` (`{eff_label}`) "
-            f"— لا توجد مقاطع مسترجعة."
+
+def render_message(content: str) -> None:
+    direction = detect_direction(content)
+    align = "left" if direction == "ltr" else "right"
+    st.markdown(
+        f"<div dir='{direction}' style='text-align:{align}; line-height:1.75;'>",
+        unsafe_allow_html=True,
+    )
+    st.markdown(content)
+    st.markdown("</div>", unsafe_allow_html=True)
+
+
+def inject_styles() -> None:
+    st.markdown(
+        """
+        <style>
+        .block-container {
+            max-width: 1140px;
+            padding-top: 1.3rem;
+            padding-bottom: 2.5rem;
+        }
+        .pharmacy-hero {
+            background: linear-gradient(135deg, #0f294a 0%, #1d4ed8 58%, #2563eb 100%);
+            color: #ffffff;
+            padding: 22px 26px;
+            border-radius: 16px;
+            margin-bottom: 16px;
+            box-shadow: 0 10px 24px rgba(29, 78, 216, 0.16);
+        }
+        .pharmacy-hero h2, .pharmacy-hero p, .pharmacy-hero span {
+            color: #ffffff;
+        }
+        .badges-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-top: 12px;
+        }
+        .badge-pill {
+            background: rgba(255, 255, 255, 0.16);
+            border: 1px solid rgba(255, 255, 255, 0.28);
+            border-radius: 999px;
+            padding: 4px 12px;
+            font-size: 13px;
+            font-weight: 600;
+        }
+        .metric-card {
+            background: #f8fafc;
+            border: 1px solid #dbeafe;
+            border-radius: 12px;
+            padding: 12px 14px;
+            text-align: center;
+        }
+        .metric-title {
+            font-size: 12px;
+            color: #475569;
+            margin-bottom: 4px;
+        }
+        .metric-num {
+            font-size: 18px;
+            font-weight: 700;
+            color: #0f294a;
+        }
+        div[data-testid="stChatMessage"] {
+            border-radius: 14px;
+            border: 1px solid #dbeafe;
+            padding: 8px 14px;
+            margin-bottom: 10px;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def apply_quick_prompt(prefix: str) -> None:
+    current = (st.session_state.get("draft_input") or "").strip()
+    if not current:
+        st.session_state["draft_input"] = f"{prefix} "
+    elif not current.startswith(prefix):
+        st.session_state["draft_input"] = f"{prefix} {current}"
+
+
+def render_evidence_panel(selected_category: str, chunks: list[dict], elapsed: float) -> None:
+    cat_label = "جميع الأقسام" if selected_category == "All Categories" else selected_category
+    cited_count = sum(1 for c in chunks if c.get("cited"))
+    top_score = chunks[0].get("score", 0.0) if chunks else 0.0
+
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        st.markdown(
+            f"<div class='metric-card'><div class='metric-title'>السجلات المستشهد بها</div><div class='metric-num'>{cited_count} / {len(chunks)}</div></div>",
+            unsafe_allow_html=True,
+        )
+    with c2:
+        st.markdown(
+            f"<div class='metric-card'><div class='metric-title'>أعلى درجة تطابق</div><div class='metric-num'>{top_score:.3f}</div></div>",
+            unsafe_allow_html=True,
+        )
+    with c3:
+        st.markdown(
+            f"<div class='metric-card'><div class='metric-title'>زمن الاستجابة</div><div class='metric-num'>{elapsed:.2f}s</div></div>",
+            unsafe_allow_html=True,
         )
 
-    lines = [
-        f"**القسم:** `{course_label}` | **اللغة:** `{lang_mode_label}` (`{eff_label}`) | "
-        f"**عدد المقاطع:** `{len(chunks)}`"
-    ]
+    st.markdown("<br>", unsafe_allow_html=True)
+    if not chunks:
+        st.info(f"القسم الحالي: **{cat_label}** — اكتب اسم دواء أو استفساراً لعرض سجلات الأدوية والبدائل المسترجعة.")
+        return
+
     for ch in chunks:
         meta = ch.get("metadata", {})
         tier = meta.get("source_tier", "quick_ref")
-        tier_ar = "📘 مرجع كتاب" if tier == "primary_book" else f"💊 سجل دواء / مرجع ({meta.get('file_type', '')})"
-        cited_badge = "✅ مستشهد به" if ch.get("cited") else "▫️ غير مستشهد به"
+        tier_label = "📘 كتاب مرجعي (PDF)" if tier == "primary_book" else f"💊 سجل دواء / مرجع ({meta.get('file_type', '')})"
+        cite_label = "✅ مستشهد به" if ch.get("cited") else "▫️ مرشح داعم"
 
         loc_parts = []
         if meta.get("page_number"):
-            loc_parts.append(f"ص {meta['page_number']}")
+            loc_parts.append(f"صفحة {meta['page_number']}")
         if meta.get("row_number"):
             loc_parts.append(f"صف {meta['row_number']}")
         if meta.get("chunk_number"):
             loc_parts.append(f"مقطع {meta['chunk_number']}")
         loc_str = " • ".join(loc_parts) if loc_parts else "-"
 
-        lines.append(
-            f"- **[{ch['rank']}]** {tier_ar} — {cited_badge} | `{meta.get('course', '-')}` | "
-            f"`{meta.get('file_name', '-')}` ({loc_str}) — `score: {ch.get('score', 0)}`\n"
-            f"  > {ch.get('text', '')}"
-        )
-    return "\n\n".join(lines)
+        title = f"[{ch['rank']}] {tier_label} — {cite_label} | {meta.get('file_name', '-')} ({loc_str}) | Score: {ch.get('score', 0)}"
+        with st.expander(title, expanded=bool(ch.get("cited"))):
+            st.caption(f"القسم: `{meta.get('course', '-')}` | Effective Score: `{ch.get('effective_score', 0)}`")
+            st.text(ch.get("text", ""))
 
 
-def chat_rag(
-    message: str,
-    history: list,
-    selected_course: str,
-    source_mode: str,
-    lang_choice: str,
-    top_k: int,
-):
-    history = list(history or [])
-    q = (message or "").strip()
-    eff_lang = resolve_effective_lang(q, lang_choice)
-
-    if len(q) < 2:
-        prompt_msg = (
-            "من فضلك اكتب اسم الدواء أو سؤالك بوضوح."
-            if eff_lang == "ar"
-            else "Please enter a clear drug name or question."
-        )
-        history.append({"role": "user", "content": message or ""})
-        history.append({"role": "assistant", "content": prompt_msg})
-        return history, "", format_sources_markdown(selected_course, [], lang_choice, eff_lang)
-
-    course_filter = None if selected_course == "All Categories" else selected_course
-    src_filter = source_mode_map.get(source_mode)
-    lang_param = lang_choice_map.get(lang_choice)
+def main() -> None:
+    inject_styles()
+    sync_runtime_config()
 
     try:
-        result = engine.answer(
-            question=q,
-            course=course_filter,
-            top_k=int(top_k),
-            source_filter=src_filter,
-            lang=lang_param,
-        )
-        reply = result.get("answer", "")
-        chunks = result.get("chunks", [])
-    except LLMError as e:
-        reply = f"⚠️ تعذر الاتصال بالنموذج ({config.LLM_PROVIDER}):\n{e}"
-        chunks = []
+        engine = load_engine()
     except Exception as e:
-        reply = f"⚠️ حدث خطأ غير متوقع:\n{e}"
-        chunks = []
+        st.error(f"تعذر تحميل فهرس الصيدلية: {e}")
+        st.info("تأكد من وجود ملفات `faiss.index` و `chunks.json` داخل مجلد `index/` أو نفّذ `python prepare_pharmacy_data.py` ثم `python ingest.py`.")
+        return
 
-    course_tag = "All Categories" if selected_course == "All Categories" else selected_course
-    lang_tag = lang_label_map.get(eff_lang, lang_choice)
-    assistant_msg = f"**القسم:** `{course_tag}` | **اللغة:** `{lang_tag}`\n\n{reply}"
+    for key, default_val in [
+        ("messages", []),
+        ("last_chunks", []),
+        ("last_elapsed", 0.0),
+        ("last_category", "All Categories"),
+        ("draft_input", ""),
+    ]:
+        if key not in st.session_state:
+            st.session_state[key] = default_val
 
-    history.append({"role": "user", "content": q})
-    history.append({"role": "assistant", "content": assistant_msg})
-    return history, "", format_sources_markdown(selected_course, chunks, lang_choice, eff_lang)
+    category_choices = ["All Categories"] + engine.courses
+    model_label = get_active_model_label()
+    total_chunks = engine.index.ntotal
+    total_categories = len(engine.courses)
 
-
-def clear_chat(selected_course: str, lang_choice: str):
-    return [], "", format_sources_markdown(selected_course, [], lang_choice, None)
-
-
-def run_batch_excel_ui(
-    excel_file,
-    selected_course: str,
-    lang_choice: str,
-    top_k: int,
-    max_rows: int,
-):
-    if excel_file is None:
-        return "⚠️ من فضلك ارفع ملف Excel (.xlsx) يحتوي على عمود `question` أولًا.", None, None
-
-    course_filter = None if selected_course == "All Categories" else selected_course
-    lang_param = lang_choice_map.get(lang_choice)
-
-    orig_answer = engine.answer
-    if lang_param in ("ar", "en"):
-        def _wrapped_answer(question, course=None, top_k=config.DEFAULT_TOP_K, source_filter=None, lang=None):
-            return orig_answer(
-                question=question,
-                course=course,
-                top_k=top_k,
-                source_filter=source_filter,
-                lang=lang_param,
-            )
-        engine.answer = _wrapped_answer  # type: ignore[method-assign]
-
-    out_path = Path(tempfile.gettempdir()) / "pharmacy_crag_test_results.xlsx"
-    try:
-        df_res = run_excel_evaluation(
-            engine=engine,
-            input_xlsx=excel_file.name,
-            output_xlsx=out_path,
-            top_k=int(top_k),
-            course_override=course_filter,
-            max_rows=int(max_rows) if max_rows and max_rows > 0 else None,
-        )
-    except Exception as e:
-        return f"⚠️ فشل الاختبار:\n{e}", None, None
-    finally:
-        engine.answer = orig_answer  # type: ignore[method-assign]
-
-    total = len(df_res)
-    passed = int((df_res["status"] == "Pass").sum()) if total else 0
-    avg_score = round(float(df_res["top_score"].mean()), 4) if total else 0.0
-    summary = (
-        f"**اكتمل الاختبار:** `{total}` سؤال | **اللغة:** `{lang_choice}` | "
-        f"**ناجح (Pass):** `{passed}` ({round(100 * passed / total, 1) if total else 0}%) | "
-        f"**متوسط Score:** `{avg_score}`"
-    )
-    preview_cols = [
-        c
-        for c in ["question_id", "question", "status", "top_score", "primary_book_used", "rag_answer"]
-        if c in df_res.columns
-    ]
-    return summary, df_res[preview_cols], str(out_path)
-
-
-custom_css = """
-.gradio-container {
-    max-width: 1050px !important;
-    margin: auto !important;
-}
-#chat-box {
-    border-radius: 14px !important;
-}
-"""
-
-active_model_info = get_active_model_label()
-
-with gr.Blocks(title="Pharmacy Corrective RAG Assistant") as demo:
-    gr.Markdown(
-        f"### 💊 مساعد الصيدلية الذكي (Corrective RAG)\n"
-        f"الوضع الحالي: **{active_model_info}**"
+    st.markdown(
+        f"""
+        <div class="pharmacy-hero">
+            <h2 style="margin:0 0 6px 0; font-size:24px; font-weight:800;">
+                💊 Pharmacy Corrective RAG Assistant
+            </h2>
+            <p style="margin:0; font-size:14px; opacity:0.95;">
+                فحص توفر الأدوية والرصيد وتصحيح الأخطاء الإملائية وترشيح البدائل المتوفرة بنفس المواد الفعالة بالعربية والإنجليزية
+            </p>
+            <div class="badges-row">
+                <span class="badge-pill">🗂️ الأقسام: {total_categories}</span>
+                <span class="badge-pill">💊 السجلات المفهرسة: {total_chunks}</span>
+                <span class="badge-pill">⚡ النموذج: {model_label}</span>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
 
-    with gr.Tab("المحادثة"):
-        with gr.Row():
-            course_dd = gr.Dropdown(
-                choices=course_choices,
-                value="All Categories",
-                label="القسم",
-                scale=2,
-            )
-            source_dd = gr.Dropdown(
-                choices=list(source_mode_map.keys()),
-                value="الكل (كتب + جداول أدوية)",
-                label="المصادر",
-                scale=2,
-            )
-            lang_dd = gr.Dropdown(
-                choices=list(lang_choice_map.keys()),
-                value="تلقائي (Auto)",
-                label="اللغة",
-                scale=2,
-            )
-            top_k_slider = gr.Slider(
-                minimum=1,
-                maximum=10,
-                value=config.DEFAULT_TOP_K,
-                step=1,
-                label="Top-K",
-                scale=1,
+    col_cat, col_src, col_lang, col_k = st.columns([2, 2, 1.6, 1])
+    with col_cat:
+        selected_category = st.selectbox("القسم", options=category_choices, index=0)
+    with col_src:
+        selected_source_label = st.selectbox("نوع المصادر", options=list(SOURCE_MODE_MAP.keys()), index=0)
+    with col_lang:
+        selected_lang_label = st.selectbox("لغة الإجابة", options=list(LANG_MODE_MAP.keys()), index=0)
+    with col_k:
+        top_k = st.slider("Top-K", min_value=1, max_value=10, value=config.DEFAULT_TOP_K, step=1)
+
+    qp_cols = st.columns(len(QUICK_PHARMACY_PROMPTS))
+    for idx, (btn_label, prefix_text) in enumerate(QUICK_PHARMACY_PROMPTS):
+        with qp_cols[idx]:
+            st.button(
+                btn_label,
+                key=f"pharm_qp_{idx}",
+                use_container_width=True,
+                on_click=apply_quick_prompt,
+                args=(prefix_text,),
             )
 
-        chatbot = gr.Chatbot(
-            elem_id="chat-box",
-            height=440,
-            label="المحادثة",
-        )
+    for msg in st.session_state.messages:
+        with st.chat_message(msg["role"]):
+            render_message(msg["content"])
 
-        with gr.Row():
-            msg_input = gr.Textbox(
-                placeholder="اكتب اسم الدواء أو سؤالك (عربي أو إنجليزي) واضغط Enter...",
-                show_label=False,
-                scale=6,
+    with st.form("pharmacy_chat_form", clear_on_submit=True):
+        in_col, send_col, clr_col = st.columns([6, 1, 1])
+        with in_col:
+            user_q = st.text_input(
+                "سؤالك",
+                key="draft_input",
+                placeholder="اكتب اسم الدواء أو سؤالك عن التوفر والبدائل (عربي أو إنجليزي)...",
+                label_visibility="collapsed",
             )
-            send_btn = gr.Button("إرسال", variant="primary", scale=1)
-            clear_btn = gr.Button("مسح", variant="secondary", scale=1)
+        with send_col:
+            submitted = st.form_submit_button("إرسال", type="primary", use_container_width=True)
+        with clr_col:
+            cleared = st.form_submit_button("مسح", use_container_width=True)
 
-        with gr.Accordion("المصادر والمقاطع المسترجعة", open=False):
-            sources_md = gr.Markdown(format_sources_markdown("All Categories", [], "تلقائي (Auto)"))
+    if cleared:
+        st.session_state.messages = []
+        st.session_state.last_chunks = []
+        st.session_state.last_elapsed = 0.0
+        st.session_state.last_category = selected_category
+        st.session_state.draft_input = ""
+        st.rerun()
 
-        send_btn.click(
-            fn=chat_rag,
-            inputs=[msg_input, chatbot, course_dd, source_dd, lang_dd, top_k_slider],
-            outputs=[chatbot, msg_input, sources_md],
-        )
-        msg_input.submit(
-            fn=chat_rag,
-            inputs=[msg_input, chatbot, course_dd, source_dd, lang_dd, top_k_slider],
-            outputs=[chatbot, msg_input, sources_md],
-        )
-        clear_btn.click(
-            fn=clear_chat,
-            inputs=[course_dd, lang_dd],
-            outputs=[chatbot, msg_input, sources_md],
-        )
+    if submitted:
+        q = (user_q or "").strip()
+        if len(q) < 2:
+            st.warning("من فضلك اكتب اسم الدواء أو سؤالك بوضوح.")
+        else:
+            category_filter = None if selected_category == "All Categories" else selected_category
+            src_filter = SOURCE_MODE_MAP.get(selected_source_label)
+            lang_param = LANG_MODE_MAP.get(selected_lang_label)
 
-    with gr.Tab("اختبار Excel"):
-        with gr.Row():
-            excel_in = gr.File(label="ملف أسئلة الاختبار (.xlsx)", file_types=[".xlsx"])
-            with gr.Column():
-                eval_course_dd = gr.Dropdown(choices=course_choices, value="All Categories", label="القسم")
-                eval_lang_dd = gr.Dropdown(
-                    choices=list(lang_choice_map.keys()),
-                    value="تلقائي (Auto)",
-                    label="اللغة",
+            t0 = time.perf_counter()
+            try:
+                res = engine.answer(
+                    question=q,
+                    course=category_filter,
+                    top_k=int(top_k),
+                    source_filter=src_filter,
+                    lang=lang_param,
                 )
-                eval_top_k = gr.Slider(1, 10, value=config.DEFAULT_TOP_K, step=1, label="Top-K")
-                eval_max_rows = gr.Number(value=10, precision=0, label="عدد الأسئلة (0 = الكل)")
-                run_eval_btn = gr.Button("تشغيل الاختبار", variant="primary")
+                elapsed = time.perf_counter() - t0
+                answer_text = res.get("answer", "")
+                chunks = res.get("chunks", [])
+            except LLMError as e:
+                elapsed = time.perf_counter() - t0
+                answer_text = f"⚠️ تعذر الاتصال بالنموذج ({config.LLM_PROVIDER}):\n{e}"
+                chunks = []
+            except Exception as e:
+                elapsed = time.perf_counter() - t0
+                answer_text = f"⚠️ حدث خطأ غير متوقع:\n{e}"
+                chunks = []
 
-        eval_summary = gr.Markdown()
-        eval_table = gr.Dataframe(label="النتائج")
-        eval_file_out = gr.File(label="تحميل التقرير (.xlsx)")
+            st.session_state.messages.append({"role": "user", "content": q})
+            st.session_state.messages.append({"role": "assistant", "content": answer_text})
+            st.session_state.last_chunks = chunks
+            st.session_state.last_elapsed = elapsed
+            st.session_state.last_category = selected_category
+            st.rerun()
 
-        run_eval_btn.click(
-            fn=run_batch_excel_ui,
-            inputs=[excel_in, eval_course_dd, eval_lang_dd, eval_top_k, eval_max_rows],
-            outputs=[eval_summary, eval_table, eval_file_out],
-        )
+    st.markdown("### 🧾 سجلات الأدوية والمصادر المسترجعة")
+    render_evidence_panel(
+        st.session_state.last_category,
+        st.session_state.last_chunks,
+        st.session_state.last_elapsed,
+    )
 
 
 if __name__ == "__main__":
-    share_flag = os.getenv("RAG_GRADIO_SHARE", "false").strip().lower() == "true"
-    demo.launch(server_name="127.0.0.1", server_port=7860, share=share_flag, css=custom_css)
+    main()
